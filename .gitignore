@@ -66,3 +66,8 @@ junit.xml
 
 # Packed tarballs from npm
 *.tgz
+
+# deployment artifacts
+instaraw/deployment-result-*.json
+comfy-setup/bundle.tgz
+comfy-setup/workflows.tgz

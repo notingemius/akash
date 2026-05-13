@@ -1,0 +1,203 @@
+---
+version: "2.0"
+
+services:
+  comfyui:
+    image: yannmichaux/comfyui:latest
+    command:
+      - /bin/bash
+      - -lc
+    args:
+      - |
+        set -uo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        mkdir -p /data
+        exec > >(tee -a /data/startup.log) 2>&1
+        echo "===== startup $(date -Is) ====="
+
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          openssh-server rsync git curl ca-certificates procps ffmpeg aria2 \
+          libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1
+
+        mkdir -p /run/sshd /root/.ssh /data/custom_nodes /data/models /data/input /data/output /data/workflows
+        chmod 700 /root/.ssh
+        printf '%s\n' "$SSH_PUBKEY" > /root/.ssh/authorized_keys
+        chmod 600 /root/.ssh/authorized_keys
+        sed -ri 's/^#?PermitRootLogin .*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+        sed -ri 's/^#?PasswordAuthentication .*/PasswordAuthentication no/' /etc/ssh/sshd_config
+        /usr/sbin/sshd || true
+
+        clone_or_update() {
+          local url="$1" dir="$2" branch="${3:-}"
+          if [ ! -d "$dir/.git" ]; then
+            rm -rf "$dir"
+            git clone --depth 1 ${branch:+--branch "$branch"} "$url" "$dir" || echo "clone failed: $url"
+          else
+            git -C "$dir" fetch origin || true
+            git -C "$dir" reset --hard "@{u}" 2>/dev/null || true
+          fi
+        }
+
+        clone_or_update https://github.com/comfyanonymous/ComfyUI.git /data/comfyui
+        clone_or_update https://github.com/ltdrdata/ComfyUI-Manager.git /data/custom_nodes/ComfyUI-Manager
+
+        # Core custom node packs needed for INSTARAW / WAN2.2 / Darkhub / AI Syndicate workflows
+        declare -a CUSTOM_NODES=(
+          "https://github.com/rgthree/rgthree-comfy.git|rgthree-comfy"
+          "https://github.com/kijai/ComfyUI-KJNodes.git|ComfyUI-KJNodes"
+          "https://github.com/kijai/ComfyUI-WanVideoWrapper.git|ComfyUI-WanVideoWrapper"
+          "https://github.com/kijai/ComfyUI-Florence2.git|ComfyUI-Florence2"
+          "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git|ComfyUI-VideoHelperSuite"
+          "https://github.com/Kosinkadink/ComfyUI-Frame-Interpolation.git|ComfyUI-Frame-Interpolation"
+          "https://github.com/ltdrdata/ComfyUI-Impact-Pack.git|ComfyUI-Impact-Pack"
+          "https://github.com/ltdrdata/ComfyUI-Impact-Subpack.git|ComfyUI-Impact-Subpack"
+          "https://github.com/Fannovel16/comfyui_controlnet_aux.git|comfyui_controlnet_aux"
+          "https://github.com/cubiq/ComfyUI_essentials.git|ComfyUI_essentials"
+          "https://github.com/yolain/ComfyUI-Easy-Use.git|ComfyUI-Easy-Use"
+          "https://github.com/ssitu/ComfyUI_UltimateSDUpscale.git|ComfyUI_UltimateSDUpscale"
+          "https://github.com/storyicon/comfyui_segment_anything.git|comfyui_segment_anything"
+          "https://github.com/kijai/ComfyUI-segment-anything-2.git|ComfyUI-segment-anything-2"
+          "https://github.com/WASasquatch/was-node-suite-comfyui.git|was-node-suite-comfyui"
+          "https://github.com/TinyTerra/ComfyUI_tinyterraNodes.git|ComfyUI_tinyterraNodes"
+          "https://github.com/pythongosssss/ComfyUI-Custom-Scripts.git|ComfyUI-Custom-Scripts"
+          "https://github.com/cubiq/ComfyUI_IPAdapter_plus.git|ComfyUI_IPAdapter_plus"
+          "https://github.com/cubiq/ComfyUI_FaceAnalysis.git|ComfyUI_FaceAnalysis"
+          "https://github.com/chrisgoringe/cg-use-everywhere.git|cg-use-everywhere"
+          "https://github.com/M1kep/ComfyLiterals.git|ComfyLiterals"
+          "https://github.com/Acly/comfyui-inpaint-nodes.git|comfyui-inpaint-nodes"
+          "https://github.com/lquesada/ComfyUI-Inpaint-CropAndStitch.git|ComfyUI-Inpaint-CropAndStitch"
+          "https://github.com/jamesWalker55/comfyui-various.git|comfyui-various"
+          "https://github.com/giriss/comfy-image-saver.git|comfy-image-saver"
+          "https://github.com/djbielejeski/a-person-mask-generator.git|a-person-mask-generator"
+          "https://github.com/Suzie1/ComfyUI_Comfyroll_CustomNodes.git|ComfyUI_Comfyroll_CustomNodes"
+          "https://github.com/spacepxl/ComfyUI-Image-Filters.git|ComfyUI-Image-Filters"
+          "https://github.com/city96/ComfyUI-GGUF.git|ComfyUI-GGUF"
+          "https://github.com/ClownsharkBatwing/RES4LYF.git|RES4LYF"
+          "https://github.com/numz/ComfyUI-WanAnimatePreprocess.git|ComfyUI-WanAnimatePreprocess"
+          "https://github.com/IceClear/ComfyUI-SeedVR2_VideoUpscaler.git|ComfyUI-SeedVR2_VideoUpscaler"
+          "https://github.com/chflame163/ComfyUI_LayerStyle.git|ComfyUI_LayerStyle"
+          "https://github.com/crystian/ComfyUI-Crystools.git|ComfyUI-Crystools"
+        )
+
+        for entry in "${CUSTOM_NODES[@]}"; do
+          url="${entry%|*}"; name="${entry##*|}"
+          clone_or_update "$url" "/data/custom_nodes/$name"
+        done
+
+        # Bundled custom nodes (INSTARAW, darkHUB Seedream 4.5, Compat patches)
+        if [ -n "${BUNDLE_URL:-}" ]; then
+          echo "fetching bundled custom_nodes from $BUNDLE_URL"
+          mkdir -p /tmp/bundle
+          curl -fsSL "$BUNDLE_URL" -o /tmp/bundle/bundle.tgz && \
+            tar -C /data/custom_nodes -xzf /tmp/bundle/bundle.tgz && \
+            echo "bundle extracted ok ($(ls /data/custom_nodes | wc -l) packs)"
+        fi
+
+        # Workflows bundle (INSTARAW v2.0, Darkhub, WAN2.2, AI Syndicate)
+        if [ -n "${WORKFLOWS_URL:-}" ]; then
+          echo "fetching workflows from $WORKFLOWS_URL"
+          curl -fsSL "$WORKFLOWS_URL" -o /tmp/workflows.tgz && \
+            tar -C /data/workflows -xzf /tmp/workflows.tgz && \
+            echo "workflows extracted ok ($(ls /data/workflows | wc -l) files)"
+        fi
+
+        rm -rf /data/comfyui/custom_nodes /data/comfyui/models /data/comfyui/input /data/comfyui/output
+        ln -s /data/custom_nodes /data/comfyui/custom_nodes
+        ln -s /data/models /data/comfyui/models
+        ln -s /data/input /data/comfyui/input
+        ln -s /data/output /data/comfyui/output
+        mkdir -p /data/comfyui/user/default
+        rm -rf /data/comfyui/user/default/workflows
+        ln -s /data/workflows /data/comfyui/user/default/workflows
+
+        echo "installing ComfyUI base requirements..."
+        /app/venv/bin/python -m pip install --no-cache-dir -r /data/comfyui/requirements.txt || echo "ComfyUI requirements install failed"
+
+        echo "installing custom node requirements..."
+        for d in /data/custom_nodes/*/; do
+          req="$d/requirements.txt"
+          if [ -f "$req" ]; then
+            echo "--- $(basename "$d") ---"
+            /app/venv/bin/python -m pip install --no-cache-dir -r "$req" || echo "req install failed for $(basename "$d")"
+          fi
+        done
+
+        echo "installing common deps in case packs missed them..."
+        /app/venv/bin/python -m pip install --no-cache-dir \
+          ultralytics insightface segment-anything onnxruntime-gpu gguf \
+          imageio-ffmpeg pyloudnorm pymatting opencv-contrib-python-headless \
+          color-matcher mss kornia rembg piexif transparent-background \
+          accelerate transformers diffusers timm peft sentencepiece protobuf \
+          mediapipe pyexiftool || echo "common deps install partial"
+
+        echo "ComfyUI head: $(git -C /data/comfyui rev-parse --short HEAD)"
+        echo "Manager head: $(git -C /data/custom_nodes/ComfyUI-Manager rev-parse --short HEAD)"
+        ls /data/custom_nodes | wc -l
+        echo "custom_nodes installed (above count)"
+
+        cd /data/comfyui
+        while true; do
+          /app/venv/bin/python main.py --listen 0.0.0.0 --port 8188
+          echo "ComfyUI exited at $(date -Is), restarting in 5s"
+          sleep 5
+        done
+    env:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      - SSH_PUBKEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKZS0ehdLJqzMkwb1pm9oDnRzG041OlYOvC6WxvzCIId devin-akashi-deploy
+      - BUNDLE_URL=https://bundle-host-bkjvookr.devinapps.com/bundle.tgz
+      - WORKFLOWS_URL=https://bundle-host-bkjvookr.devinapps.com/workflows.tgz
+    expose:
+      - port: 8188
+        as: 80
+        to:
+          - global: true
+        http_options:
+          max_body_size: 104857600
+          read_timeout: 60000
+          send_timeout: 60000
+      - port: 22
+        as: 22
+        proto: tcp
+        to:
+          - global: true
+    params:
+      storage:
+        data:
+          mount: /data
+
+profiles:
+  compute:
+    comfyui:
+      resources:
+        cpu:
+          units: 16
+        memory:
+          size: 96Gi
+        gpu:
+          units: 1
+          attributes:
+            vendor:
+              nvidia:
+                - model: h100
+                  ram: 80Gi
+        storage:
+          - size: 30Gi
+          - name: data
+            size: 200Gi
+            attributes:
+              persistent: true
+              class: beta3
+  placement:
+    h100-us:
+      pricing:
+        comfyui:
+          denom: uakt
+          amount: 8000000
+
+deployment:
+  comfyui:
+    h100-us:
+      profile: comfyui
+      count: 1
