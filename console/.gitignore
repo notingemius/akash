@@ -1,0 +1,105 @@
+# Worktrees
+.worktrees
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+.pnpm-debug.log*
+
+# Diagnostic reports (https://nodejs.org/api/report.html)
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Coverage directories and reports
+lib-cov
+coverage
+*.lcov
+.nyc_output
+
+# Dependency directories
+node_modules/
+jspm_packages/
+web_modules/
+bower_components
+
+# Build directories and tools
+build/Release
+.grunt
+.lock-wscript
+.next
+public/sw*
+public/workbox-*
+out
+dist
+build.ps1
+apps/deploy-web/public/sdl-schema.yaml
+
+# Caches
+.npm
+.eslintcache
+.stylelintcache
+.rpt2_cache/
+.rts2_cache_cjs/
+.rts2_cache_es/
+.rts2_cache_umd/
+.turbo
+.yarn/cache
+.yarn/unplugged
+.yarn/build-state.yml
+.yarn/install-state.gz
+.pnp.*
+*.tsbuildinfo
+
+# Optional REPL history
+.node_repl_history
+
+# Output of 'npm pack'
+*.tgz
+
+# Yarn Integrity file
+.yarn-integrity
+
+# dotenv environment variable files
+apps/indexer/.env
+apps/provider-console/.env
+apps/provider-proxy/.env
+apps/stats-web/.env
+.env.*.local
+.env.local
+.env.local.*
+
+
+# IDE files
+.idea
+.vscode
+.vscode-test
+
+# Data Folder
+data
+testdata
+test-results
+
+# macos
+.DS_Store
+.github/test-data
+junit.xml
+
+# Leap extension local storage for e2e tests with playwright
+apps/deploy-web/tests/ui/fixture/leapExtensionLocalStorage.*.json
+
+# Clinic.js diagnostic artifacts
+.clinic
+profile-results.json
+
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+.github/workflows/test*.yml

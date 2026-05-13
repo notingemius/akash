@@ -1,0 +1,242 @@
+import React from "react";
+import type { components } from "@akashnetwork/react-query-sdk/notifications";
+import { createReactQueryApiClient } from "@akashnetwork/react-query-sdk/notifications/create-react-query-client";
+import { CustomSnackbarProvider } from "@akashnetwork/ui/context";
+import type { RequestFn, RequestFnResponse } from "@openapi-qraft/react";
+import merge from "lodash/merge";
+import { describe, expect, it, vi } from "vitest";
+
+import type { ChildrenProps, ContainerInput } from "@src/components/alerts/DeploymentAlertsContainer/DeploymentAlertsContainer";
+import { DeploymentAlertsContainer } from "@src/components/alerts/DeploymentAlertsContainer/DeploymentAlertsContainer";
+import { USDC_IBC_DENOMS } from "@src/config/denom.config";
+import { queryClient } from "@src/queries";
+import { deploymentToDto } from "@src/utils/deploymentDetailUtils";
+
+import { act, render, screen } from "@testing-library/react";
+import { buildRpcDeployment } from "@tests/seeders/deployment";
+import { buildNotificationChannel } from "@tests/seeders/notificationChannel";
+import { createContainerTestingChildCapturer } from "@tests/unit/container-testing-child-capturer";
+import { TestContainerProvider } from "@tests/unit/TestContainerProvider";
+
+describe(DeploymentAlertsContainer.name, () => {
+  it("triggers deployment alert request with the correct values", async () => {
+    const { requestFn, input, child, dseq } = await setup();
+
+    await act(() => child.upsert(input));
+
+    expect(requestFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "post",
+        url: "/v1/deployment-alerts/{dseq}"
+      }),
+      expect.objectContaining({
+        parameters: {
+          path: { dseq }
+        },
+        body: {
+          data: merge({}, input, {
+            alerts: {
+              deploymentBalance: {
+                threshold: 4000000
+              }
+            }
+          })
+        }
+      })
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("alert-config-success-notification")).toBeInTheDocument();
+    });
+  });
+
+  it("shows error notification on failed request", async () => {
+    const { requestFn, input, child } = await setup();
+
+    requestFn.mockRejectedValue(new Error("API Error"));
+
+    await act(() => child.upsert(input));
+
+    expect(screen.queryByTestId("alert-config-error-notification")).toBeInTheDocument();
+  });
+
+  it("handles deployment closed alert configuration", async () => {
+    const { requestFn, child, dseq } = await setup();
+    const input: ContainerInput = {
+      alerts: {
+        deploymentClosed: {
+          enabled: true,
+          notificationChannelId: buildNotificationChannel().id
+        }
+      }
+    };
+
+    await act(() => child.upsert(input));
+
+    expect(requestFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "post",
+        url: "/v1/deployment-alerts/{dseq}"
+      }),
+      expect.objectContaining({
+        parameters: {
+          path: { dseq }
+        },
+        body: {
+          data: input
+        }
+      })
+    );
+  });
+
+  it("handles escrow balance alert configuration", async () => {
+    const { requestFn, child, dseq } = await setup();
+    const input: ContainerInput = {
+      alerts: {
+        deploymentBalance: {
+          enabled: true,
+          threshold: 100,
+          notificationChannelId: buildNotificationChannel().id
+        }
+      }
+    };
+
+    await act(() => child.upsert(input));
+
+    expect(requestFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "post",
+        url: "/v1/deployment-alerts/{dseq}"
+      }),
+      expect.objectContaining({
+        parameters: {
+          path: { dseq }
+        },
+        body: {
+          data: expect.objectContaining({
+            alerts: {
+              deploymentBalance: expect.objectContaining({
+                threshold: expect.any(Number)
+              })
+            }
+          })
+        }
+      })
+    );
+  });
+
+  it("handles both deployment closed and balance alerts", async () => {
+    const { requestFn, child, dseq } = await setup();
+    const input: ContainerInput = {
+      alerts: {
+        deploymentClosed: {
+          enabled: true,
+          notificationChannelId: buildNotificationChannel().id
+        },
+        deploymentBalance: {
+          enabled: true,
+          threshold: 50,
+          notificationChannelId: buildNotificationChannel().id
+        }
+      }
+    };
+
+    await act(() => child.upsert(input));
+
+    expect(requestFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "post",
+        url: "/v1/deployment-alerts/{dseq}"
+      }),
+      expect.objectContaining({
+        parameters: {
+          path: { dseq }
+        },
+        body: {
+          data: expect.objectContaining({
+            alerts: {
+              deploymentClosed: expect.objectContaining({
+                enabled: true
+              }),
+              deploymentBalance: expect.objectContaining({
+                enabled: true,
+                threshold: expect.any(Number)
+              })
+            }
+          })
+        }
+      })
+    );
+  });
+
+  it("provides max balance threshold", async () => {
+    const { child } = await setup();
+
+    expect(child.maxBalanceThreshold).toBeGreaterThan(0);
+  });
+
+  it("invalidates queries on successful mutation", async () => {
+    const { requestFn, input, child } = await setup();
+    const invalidateQueriesSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(() => child.upsert(input));
+
+    expect(requestFn).toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(invalidateQueriesSpy).toHaveBeenCalled();
+    });
+  });
+
+  async function setup() {
+    const rpcDeployment = buildRpcDeployment({
+      denom: USDC_IBC_DENOMS["mainnet"],
+      escrow_account: { state: { funds: [{ denom: USDC_IBC_DENOMS["mainnet"], amount: "5000000.000000000000000000" }] } }
+    });
+    const deployment = deploymentToDto(rpcDeployment);
+    const dseq = deployment.dseq;
+    const input: ContainerInput = {
+      alerts: {
+        deploymentClosed: {
+          enabled: true,
+          notificationChannelId: buildNotificationChannel().id
+        },
+        deploymentBalance: {
+          enabled: true,
+          notificationChannelId: buildNotificationChannel().id,
+          threshold: 4
+        }
+      }
+    };
+
+    const requestFn = vi.fn(
+      () =>
+        Promise.resolve({
+          data: {
+            dseq,
+            alerts: {}
+          }
+        }) as Promise<RequestFnResponse<components["schemas"]["DeploymentAlertsResponse"]["data"], unknown>>
+    );
+
+    const services = {
+      queryClient: () => queryClient,
+      notificationsApi: () =>
+        createReactQueryApiClient({
+          requestFn: requestFn as RequestFn<any, Error>,
+          baseUrl: "",
+          queryClient
+        })
+    };
+
+    const childCapturer = createContainerTestingChildCapturer<ChildrenProps>();
+
+    render(
+      <CustomSnackbarProvider>
+        <TestContainerProvider services={services}>
+          <DeploymentAlertsContainer deployment={deployment}>{childCapturer.renderChild}</DeploymentAlertsContainer>
+        </TestContainerProvider>
+      </CustomSnackbarProvider>
+    );
+
+    return { requestFn, input, child: await childCapturer.awaitChild(), dseq };
+  }
+});

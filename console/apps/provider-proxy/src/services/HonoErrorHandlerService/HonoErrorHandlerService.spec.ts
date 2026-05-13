@@ -1,0 +1,64 @@
+import type { LoggerService } from "@akashnetwork/logging";
+import { describe, expect, it, vi } from "vitest";
+import { mock } from "vitest-mock-extended";
+import { ZodError } from "zod";
+
+import type { AppContext } from "../../types/AppContext";
+import { HonoErrorHandlerService } from "./HonoErrorHandlerService";
+
+describe(HonoErrorHandlerService.name, () => {
+  it("returns 400 status error on ZodError", async () => {
+    const service = setup();
+    const error = new ZodError([]);
+    const response = {};
+    const json = vi.fn(() => response);
+
+    const result = await service.handle(error, { json } as unknown as AppContext);
+
+    expect(result).toEqual(response);
+    expect(json).toHaveBeenCalledWith(
+      {
+        error: "BadRequestError",
+        message: "Validation error",
+        code: "validation_error",
+        type: "validation_error",
+        data: error.errors
+      },
+      { status: 400 }
+    );
+  });
+
+  it("returns 500 status error on unknown error", async () => {
+    const service = setup();
+    const error = new Error("Unknown error");
+    const response = {};
+    const json = vi.fn(() => response);
+
+    const result = await service.handle(error, { json } as unknown as AppContext);
+
+    expect(result).toEqual(response);
+    expect(json).toHaveBeenCalledWith(
+      {
+        error: "InternalServerError",
+        message: "Internal server error",
+        code: "internal_server_error",
+        type: "server_error"
+      },
+      { status: 500 }
+    );
+  });
+
+  it("logs error", async () => {
+    const logger = mock<LoggerService>();
+    const service = setup({ logger });
+    const error = new Error("Unknown error");
+    const json = vi.fn();
+    await service.handle(error, { json } as unknown as AppContext);
+
+    expect(logger.error).toHaveBeenCalledWith({ error });
+  });
+
+  function setup(input?: { logger?: LoggerService }) {
+    return new HonoErrorHandlerService(input?.logger ?? mock<LoggerService>());
+  }
+});

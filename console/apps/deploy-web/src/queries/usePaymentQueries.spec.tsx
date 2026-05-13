@@ -1,0 +1,245 @@
+import type { StripeService } from "@akashnetwork/http-sdk";
+import { QueryClient } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
+import { mock } from "vitest-mock-extended";
+
+import {
+  useDefaultPaymentMethodQuery,
+  usePaymentMethodsQuery,
+  usePaymentMutations,
+  usePaymentTransactionsQuery,
+  useSetupIntentMutation
+} from "./usePaymentQueries";
+
+import { act } from "@testing-library/react";
+import {
+  createMockCouponResponse,
+  createMockItems,
+  createMockPaymentMethod,
+  createMockPaymentResponse,
+  createMockRemovedPaymentMethod,
+  createMockSetupIntent,
+  createMockTransaction
+} from "@tests/seeders/payment";
+import { type RenderAppHookOptions, setupQuery } from "@tests/unit/query-client";
+
+// Helper to setup query with access to queryClient for spy verification
+function setupQueryWithClient<T>(hook: () => T, options?: RenderAppHookOptions) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false
+      }
+    }
+  });
+
+  const hookResult = setupQuery(hook, {
+    ...options,
+    services: {
+      ...options?.services,
+      queryClient: () => queryClient
+    }
+  });
+
+  return { ...hookResult, queryClient };
+}
+
+describe("usePaymentQueries", () => {
+  it("fetches payment methods", async () => {
+    const mockMethods = createMockItems(createMockPaymentMethod, 2);
+    const stripeService = mock<StripeService>({
+      getPaymentMethods: vi.fn().mockResolvedValue(mockMethods)
+    });
+    const { result } = setupQuery(() => usePaymentMethodsQuery(), {
+      services: { stripe: () => stripeService }
+    });
+    await vi.waitFor(() => {
+      expect(stripeService.getPaymentMethods).toHaveBeenCalled();
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.data).toEqual(mockMethods);
+    });
+  });
+
+  it("fetches default payment method", async () => {
+    const mockDefaultMethod = createMockPaymentMethod({ isDefault: true });
+    const stripeService = mock<StripeService>({
+      getDefaultPaymentMethod: vi.fn().mockResolvedValue(mockDefaultMethod)
+    });
+    const { result } = setupQuery(() => useDefaultPaymentMethodQuery(), {
+      services: { stripe: () => stripeService }
+    });
+    await vi.waitFor(() => {
+      expect(stripeService.getDefaultPaymentMethod).toHaveBeenCalled();
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.data).toEqual(mockDefaultMethod);
+    });
+  });
+
+  it("fetches payment transactions", async () => {
+    const mockTransactions = {
+      transactions: createMockItems(createMockTransaction, 2)
+    };
+    const stripeService = mock<StripeService>({
+      getCustomerTransactions: vi.fn().mockResolvedValue(mockTransactions)
+    });
+    const { result } = setupQuery(() => usePaymentTransactionsQuery({ limit: 2 }), {
+      services: { stripe: () => stripeService }
+    });
+    await vi.waitFor(() => {
+      expect(stripeService.getCustomerTransactions).toHaveBeenCalledWith({ limit: 2 });
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.data?.transactions).toEqual(mockTransactions.transactions);
+    });
+  });
+
+  it("creates setup intent", async () => {
+    const mockSetupIntent = createMockSetupIntent();
+    const stripeService = mock<StripeService>({
+      createSetupIntent: vi.fn().mockResolvedValue(mockSetupIntent)
+    });
+    const { result } = setupQuery(() => useSetupIntentMutation(), {
+      services: { stripe: () => stripeService }
+    });
+    await act(async () => result.current.mutateAsync());
+    await vi.waitFor(() => {
+      expect(stripeService.createSetupIntent).toHaveBeenCalled();
+    });
+  });
+
+  describe("usePaymentMutations", () => {
+    it("confirms payment and invalidate queries", async () => {
+      const mockPaymentResponse = createMockPaymentResponse();
+      const stripeService = mock<StripeService>({
+        confirmPayment: vi.fn().mockResolvedValue(mockPaymentResponse)
+      });
+      const { result } = setupQuery(() => usePaymentMutations(), {
+        services: { stripe: () => stripeService }
+      });
+
+      await act(async () => {
+        await result.current.confirmPayment.mutateAsync({
+          userId: "u1",
+          paymentMethodId: mockPaymentResponse.id,
+          amount: mockPaymentResponse.amount,
+          currency: mockPaymentResponse.currency
+        });
+      });
+
+      await vi.waitFor(() => {
+        expect(stripeService.confirmPayment).toHaveBeenCalled();
+      });
+    });
+
+    it("applies coupon and invalidate discounts", async () => {
+      const mockCouponResponse = createMockCouponResponse();
+      const stripeService = mock<StripeService>({
+        applyCoupon: vi.fn().mockResolvedValue(mockCouponResponse)
+      });
+      const { result } = setupQuery(() => usePaymentMutations(), {
+        services: { stripe: () => stripeService }
+      });
+
+      await act(async () => {
+        await result.current.applyCoupon.mutateAsync({ coupon: mockCouponResponse.coupon.id, userId: "u1" });
+      });
+
+      await vi.waitFor(() => {
+        expect(stripeService.applyCoupon).toHaveBeenCalledWith(mockCouponResponse.coupon.id, "u1");
+      });
+    });
+
+    it("handles coupon application error response", async () => {
+      const mockErrorResponse = {
+        coupon: null,
+        error: {
+          message: "No valid promotion code or coupon found with the provided code"
+        }
+      };
+      const stripeService = mock<StripeService>({
+        applyCoupon: vi.fn().mockResolvedValue(mockErrorResponse)
+      });
+      const { result } = setupQuery(() => usePaymentMutations(), {
+        services: { stripe: () => stripeService }
+      });
+
+      const response = await act(async () => result.current.applyCoupon.mutateAsync({ coupon: "INVALID", userId: "u1" }));
+      expect(response.error?.message).toBe("No valid promotion code or coupon found with the provided code");
+
+      await vi.waitFor(() => {
+        expect(stripeService.applyCoupon).toHaveBeenCalledWith("INVALID", "u1");
+      });
+    });
+
+    it("removes payment method and invalidate methods", async () => {
+      const mockRemovedPaymentMethod = createMockRemovedPaymentMethod();
+      const stripeService = mock<StripeService>({
+        removePaymentMethod: vi.fn().mockResolvedValue(mockRemovedPaymentMethod)
+      });
+      const { result, queryClient } = setupQueryWithClient(() => usePaymentMutations(), {
+        services: { stripe: () => stripeService }
+      });
+
+      const invalidateQueriesSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+      await act(async () => {
+        await result.current.removePaymentMethod.mutateAsync(mockRemovedPaymentMethod.id);
+      });
+
+      await vi.waitFor(() => {
+        expect(stripeService.removePaymentMethod).toHaveBeenCalledWith(mockRemovedPaymentMethod.id);
+        expect(invalidateQueriesSpy).toHaveBeenCalledWith({ queryKey: ["PAYMENT_METHODS"] });
+      });
+    });
+
+    it("validates payment method after 3DS and invalidates queries", async () => {
+      const mockValidationResponse = { success: true };
+      const stripeService = mock<StripeService>({
+        validatePaymentMethodAfter3DS: vi.fn().mockResolvedValue(mockValidationResponse)
+      });
+      const { result, queryClient } = setupQueryWithClient(() => usePaymentMutations(), {
+        services: { stripe: () => stripeService }
+      });
+
+      const invalidateQueriesSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+      await act(async () => {
+        await result.current.validatePaymentMethodAfter3DS.mutateAsync({
+          paymentMethodId: "pm_123",
+          paymentIntentId: "pi_123"
+        });
+      });
+
+      await vi.waitFor(() => {
+        expect(stripeService.validatePaymentMethodAfter3DS).toHaveBeenCalledWith({
+          paymentMethodId: "pm_123",
+          paymentIntentId: "pi_123"
+        });
+        expect(invalidateQueriesSpy).toHaveBeenCalledWith({ queryKey: ["PAYMENT_METHODS"] });
+      });
+    });
+
+    it("sets payment method as default and invalidates queries", async () => {
+      const mockPaymentMethod = createMockPaymentMethod({ isDefault: true });
+      const stripeService = mock<StripeService>({
+        setPaymentMethodAsDefault: vi.fn().mockResolvedValue(mockPaymentMethod)
+      });
+      const { result, queryClient } = setupQueryWithClient(() => usePaymentMutations(), {
+        services: { stripe: () => stripeService }
+      });
+
+      const invalidateQueriesSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+      await act(async () => {
+        await result.current.setPaymentMethodAsDefault.mutateAsync("pm_123");
+      });
+
+      await vi.waitFor(() => {
+        expect(stripeService.setPaymentMethodAsDefault).toHaveBeenCalledWith({ id: "pm_123" });
+        expect(invalidateQueriesSpy).toHaveBeenCalledWith({ queryKey: ["PAYMENT_METHODS"] });
+        expect(invalidateQueriesSpy).toHaveBeenCalledWith({ queryKey: ["DEFAULT_PAYMENT_METHOD"] });
+      });
+    });
+  });
+});

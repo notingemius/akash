@@ -1,0 +1,419 @@
+"use client";
+import React, { useEffect, useMemo, useState } from "react";
+import { isHttpError, type TxOutput } from "@akashnetwork/http-sdk";
+import { Snackbar } from "@akashnetwork/ui/components";
+import type { EncodeObject } from "@cosmjs/proto-signing";
+import { OpenNewWindow } from "iconoir-react";
+import { useAtom } from "jotai";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import type { SnackbarKey } from "notistack";
+import { useSnackbar } from "notistack";
+
+import type { LoadingState } from "@src/components/layout/TransactionModal";
+import { TransactionModal } from "@src/components/layout/TransactionModal";
+import { useAllowance } from "@src/hooks/useAllowance";
+import { useManagedWallet } from "@src/hooks/useManagedWallet";
+import { useSelectedChain } from "@src/hooks/useSelectedChain/useSelectedChain";
+import { useUser } from "@src/hooks/useUser";
+import { useWhen } from "@src/hooks/useWhen";
+import { useManager } from "@src/lib/cosmos-kit-jotai";
+import { useBalances } from "@src/queries/useBalancesQuery";
+import networkStore from "@src/store/networkStore";
+import walletStore from "@src/store/walletStore";
+import type { AppError } from "@src/types";
+import { getStorageWallets, updateStorageManagedWallet, updateStorageWallets } from "@src/utils/walletUtils";
+import { useServices } from "../ServicesProvider";
+import { useSettings } from "../SettingsProvider";
+import { settingsIdAtom } from "../SettingsProvider/settingsStore";
+
+const CONSOLE_MEMO = "akash console";
+
+const ERROR_MESSAGES = {
+  5: "Insufficient funds",
+  9: "Unknown address",
+  11: "Out of gas",
+  12: "Memo too large",
+  13: "Insufficient fee",
+  19: "Tx already in mempool",
+  25: "Invalid gas adjustment"
+};
+
+type ManagedWalletMarker =
+  | {
+      isManaged: true;
+      denom: string;
+    }
+  | {
+      isManaged: false;
+      denom: undefined;
+    };
+
+export type ContextType = {
+  address: string;
+  walletName: string;
+  isWalletConnected: boolean;
+  isWalletLoaded: boolean;
+  connectManagedWallet: () => void;
+  logout: () => void;
+  signAndBroadcastTx: (msgs: EncodeObject[]) => Promise<boolean>;
+  isCustodial: boolean;
+  isWalletLoading: boolean;
+  isTrialing: boolean;
+  isOnboarding: boolean;
+  creditAmount?: number;
+  switchWalletType: () => void;
+  hasManagedWallet: boolean;
+  managedWalletError?: AppError;
+} & ManagedWalletMarker;
+
+/**
+ * @private for testing only
+ */
+export const WalletProviderContext = React.createContext<ContextType>({} as ContextType);
+
+const MESSAGE_STATES: Record<string, LoadingState> = {
+  "/akash.deployment.v1beta4.MsgCloseDeployment": "closingDeployment",
+  "/akash.deployment.v1beta4.MsgCreateDeployment": "searchingProviders",
+  "/akash.market.v1beta5.MsgCreateLease": "creatingDeployment",
+  "/akash.deployment.v1beta4.MsgUpdateDeployment": "updatingDeployment",
+  "/akash.escrow.v1.MsgAccountDeposit": "depositingDeployment"
+};
+
+/**
+ * WalletProvider is a client only component
+ */
+export const WalletProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { analyticsService, tx: txHttpService, publicConfig: appConfig, urlService, windowLocation } = useServices();
+
+  const [, setSettingsId] = useAtom(settingsIdAtom);
+  const [isWalletLoaded, setIsWalletLoaded] = useState<boolean>(true);
+  const [loadingState, setLoadingState] = useState<LoadingState | undefined>(undefined);
+  const { enqueueSnackbar, closeSnackbar } = useSnackbar();
+  const router = useRouter();
+  const { settings } = useSettings();
+  const { user } = useUser();
+  const userWallet = useSelectedChain();
+  const { wallet: managedWallet, isLoading: isManagedWalletLoading, create: createManagedWallet, createError: managedWalletError } = useManagedWallet();
+  const [selectedWalletType, setSelectedWalletType] = useAtom(walletStore.selectedWalletType);
+  const {
+    address: walletAddress,
+    username,
+    isWalletConnected
+  } = useMemo(() => (selectedWalletType === "managed" && managedWallet) || userWallet, [managedWallet, userWallet, selectedWalletType]);
+  const { refetch: refetchBalances } = useBalances(walletAddress);
+  const custodialWalletManager = useManager();
+  const managedMarker = useMemo((): ManagedWalletMarker => {
+    if (!!managedWallet && managedWallet?.address === walletAddress) {
+      return { isManaged: true, denom: managedWallet.denom };
+    }
+
+    return { isManaged: false, denom: undefined };
+  }, [walletAddress, managedWallet]);
+  const { isManaged } = managedMarker;
+  const {
+    fee: { default: feeGranter }
+  } = useAllowance(walletAddress as string, isManaged);
+  const [selectedNetworkId, setSelectedNetworkId] = networkStore.useSelectedNetworkIdStore();
+  const isLoading = (selectedWalletType === "managed" && isManagedWalletLoading) || (selectedWalletType === "custodial" && userWallet.isWalletConnecting);
+
+  useWhen(walletAddress, loadWallet);
+
+  useWhen(isWalletConnected && selectedWalletType, () => {
+    if (selectedWalletType === "custodial") {
+      analyticsService.track(
+        "connect_wallet",
+        {
+          category: "wallet",
+          label: "Connect wallet"
+        },
+        "GA"
+      );
+      analyticsService.identify({ custodialWallet: true });
+      analyticsService.trackSwitch("connect_wallet", "custodial", "Amplitude");
+    } else if (selectedWalletType === "managed") {
+      analyticsService.identify({ managedWallet: true });
+      analyticsService.trackSwitch("connect_wallet", "managed", "Amplitude");
+    }
+  });
+
+  useEffect(() => {
+    if (!settings.apiEndpoint || !settings.rpcEndpoint) return;
+
+    custodialWalletManager?.addEndpoints({
+      akash: { rest: [settings.apiEndpoint], rpc: [settings.rpcEndpoint] },
+      "akash-sandbox": { rest: [settings.apiEndpoint], rpc: [settings.rpcEndpoint] },
+      "akash-testnet": { rest: [settings.apiEndpoint], rpc: [settings.rpcEndpoint] }
+    });
+  }, [custodialWalletManager, settings.apiEndpoint, settings.rpcEndpoint]);
+
+  useEffect(() => {
+    setSettingsId(walletAddress || null);
+  }, [walletAddress]);
+
+  useEffect(() => {
+    if (selectedWalletType === "managed" && selectedNetworkId !== appConfig.NEXT_PUBLIC_MANAGED_WALLET_NETWORK_ID) {
+      setSelectedNetworkId(appConfig.NEXT_PUBLIC_MANAGED_WALLET_NETWORK_ID);
+      windowLocation.href = urlService.home();
+    }
+  }, [selectedWalletType, selectedNetworkId, appConfig.NEXT_PUBLIC_MANAGED_WALLET_NETWORK_ID, setSelectedNetworkId, windowLocation, urlService]);
+
+  function switchWalletType() {
+    if (selectedWalletType === "custodial" && !managedWallet) {
+      userWallet.disconnect();
+    }
+
+    if (selectedWalletType === "managed" && !userWallet.isWalletConnected) {
+      userWallet.connect();
+    }
+
+    if (selectedWalletType === "managed" && managedWallet) {
+      updateStorageManagedWallet({
+        ...managedWallet,
+        selected: false
+      });
+    }
+
+    setSelectedWalletType(prev => (prev === "custodial" ? "managed" : "custodial"));
+  }
+
+  function connectManagedWallet() {
+    if (!managedWallet) {
+      createManagedWallet();
+    }
+    setSelectedWalletType("managed");
+  }
+
+  function logout() {
+    userWallet.disconnect();
+
+    analyticsService.track("disconnect_wallet", {
+      category: "wallet",
+      label: "Disconnect wallet"
+    });
+
+    router.push(urlService.home());
+
+    if (managedWallet) {
+      setSelectedWalletType("managed");
+    }
+  }
+
+  async function loadWallet(): Promise<void> {
+    const networkId =
+      isManaged && selectedNetworkId !== appConfig.NEXT_PUBLIC_MANAGED_WALLET_NETWORK_ID ? appConfig.NEXT_PUBLIC_MANAGED_WALLET_NETWORK_ID : undefined;
+    let currentWallets = getStorageWallets(networkId);
+
+    if (!currentWallets.some(x => x.address === walletAddress)) {
+      currentWallets = [...currentWallets, { name: username || "", address: walletAddress as string, selected: true, isManaged: false }];
+    }
+
+    currentWallets = currentWallets.map(x => ({ ...x, selected: x.address === walletAddress }));
+
+    updateStorageWallets(currentWallets, networkId);
+
+    setIsWalletLoaded(true);
+
+    if (networkId) {
+      setSelectedNetworkId(networkId);
+    }
+  }
+
+  async function signAndBroadcastTx(msgs: EncodeObject[]): Promise<boolean> {
+    let pendingSnackbarKey: SnackbarKey | null = null;
+    let txResult: TxOutput;
+
+    try {
+      if (!!user?.id && isManaged) {
+        const mainMessage = msgs.find(msg => msg.typeUrl in MESSAGE_STATES);
+
+        if (mainMessage) {
+          setLoadingState(MESSAGE_STATES[mainMessage.typeUrl]);
+        }
+
+        txResult = await txHttpService.signAndBroadcastTx({ userId: user.id, messages: msgs });
+      } else {
+        const enqueueTxSnackbar = () => {
+          pendingSnackbarKey = enqueueSnackbar(<Snackbar title="Broadcasting transaction..." subTitle="Please wait a few seconds" showLoading />, {
+            variant: "info",
+            autoHideDuration: null
+          });
+        };
+        setLoadingState("waitingForApproval");
+        const estimatedFees = await userWallet.estimateFee(msgs, undefined, CONSOLE_MEMO);
+        const txRaw = await userWallet.sign(
+          msgs,
+          {
+            ...estimatedFees,
+            granter: feeGranter
+          },
+          CONSOLE_MEMO
+        );
+
+        setLoadingState("broadcasting");
+        enqueueTxSnackbar();
+        txResult = await userWallet.broadcast(txRaw);
+
+        setLoadingState(undefined);
+      }
+
+      if (txResult.code !== 0) {
+        throw new Error(txResult.rawLog);
+      }
+
+      if (!managedWallet) {
+        showTransactionSnackbar("Transaction success!", "", txResult.transactionHash, "success");
+      }
+
+      analyticsService.track("successful_tx", {
+        category: "transactions",
+        label: "Successful transaction"
+      });
+
+      return true;
+    } catch (err: any) {
+      console.error(err);
+
+      if (isHttpError(err) && err.response?.status !== 500) {
+        const [title, message] = err.response?.data?.message?.split(": ") ?? [];
+        showTransactionSnackbar(title || message || "Error", message, "", "error");
+      } else {
+        const transactionHash = err.txHash;
+        let errorMsg = "An error has occurred";
+
+        if (err.message?.includes("was submitted but was not yet found on the chain")) {
+          errorMsg = "Transaction timeout";
+        } else if (err.message) {
+          try {
+            const reg = /Broadcasting transaction failed with code (.+?) \(codespace: (.+?)\)/i;
+            const match = err.message.match(reg);
+            const log = err.message.substring(err.message.indexOf("Log"), err.message.length);
+
+            if (match) {
+              const code = parseInt(match[1]);
+              const codeSpace = match[2];
+
+              if (codeSpace === "sdk" && code in ERROR_MESSAGES) {
+                errorMsg = ERROR_MESSAGES[code as keyof typeof ERROR_MESSAGES];
+              }
+            }
+
+            if (log) {
+              errorMsg += `. ${log}`;
+            }
+          } catch (err) {
+            console.error(err);
+          }
+        }
+
+        if (!errorMsg.includes("Request rejected")) {
+          analyticsService.track("failed_tx", {
+            category: "transactions",
+            label: "Failed transaction"
+          });
+        }
+
+        showTransactionSnackbar("Transaction has failed...", errorMsg, transactionHash, "error");
+      }
+
+      return false;
+    } finally {
+      refetchBalances();
+      if (pendingSnackbarKey) {
+        closeSnackbar(pendingSnackbarKey);
+      }
+
+      setLoadingState(undefined);
+    }
+  }
+
+  const showTransactionSnackbar = (
+    snackTitle: string,
+    snackMessage: string,
+    transactionHash: string,
+    snackVariant: React.ComponentProps<typeof Snackbar>["iconVariant"]
+  ) => {
+    enqueueSnackbar(
+      <Snackbar
+        title={snackTitle}
+        subTitle={<TransactionSnackbarContent snackMessage={snackMessage} transactionHash={transactionHash} isError={snackVariant === "error"} />}
+        iconVariant={snackVariant}
+      />,
+      {
+        variant: snackVariant,
+        autoHideDuration: 10000
+      }
+    );
+  };
+
+  return (
+    <WalletProviderContext.Provider
+      value={{
+        address: walletAddress as string,
+        walletName: username as string,
+        isWalletConnected,
+        isWalletLoaded,
+        connectManagedWallet,
+        logout,
+        signAndBroadcastTx,
+        isCustodial: !isManaged,
+        isWalletLoading: isLoading,
+        isTrialing: isManaged && !!managedWallet?.isTrialing,
+        isOnboarding: !!user?.userId && isManaged && !!managedWallet?.isTrialing,
+        creditAmount: isManaged ? managedWallet?.creditAmount : 0,
+        hasManagedWallet: !!managedWallet,
+        managedWalletError,
+        switchWalletType,
+        ...managedMarker
+      }}
+    >
+      {children}
+
+      <TransactionModal state={loadingState} />
+    </WalletProviderContext.Provider>
+  );
+};
+
+// Hook
+export function useWallet() {
+  return { ...React.useContext(WalletProviderContext) };
+}
+
+export function useIsManagedWalletUser() {
+  const { isManaged: canVisit, isWalletLoading: isLoading } = useWallet();
+
+  return { canVisit, isLoading };
+}
+
+const SUPPORT_EMAIL = "support@akash.network";
+
+const TransactionSnackbarContent: React.FC<{ snackMessage: string; transactionHash: string; isError?: boolean }> = ({
+  snackMessage,
+  transactionHash,
+  isError
+}) => {
+  const { publicConfig: appConfig } = useServices();
+  const selectedNetworkId = networkStore.useSelectedNetworkId();
+  const txUrl = transactionHash && `${appConfig.NEXT_PUBLIC_STATS_APP_URL}/transactions/${transactionHash}?network=${selectedNetworkId}`;
+
+  return (
+    <>
+      {snackMessage}
+      {snackMessage && <br />}
+      {txUrl && (
+        <Link href={txUrl} target="_blank" className="inline-flex items-center space-x-2 !text-white">
+          <span>View transaction</span>
+          <OpenNewWindow className="text-xs" />
+        </Link>
+      )}
+      {isError && (
+        <div className="mt-2 text-xs">
+          Need help?{" "}
+          <a href={`mailto:${SUPPORT_EMAIL}?subject=Transaction Error&body=${encodeURIComponent(snackMessage)}`} className="underline">
+            Contact {SUPPORT_EMAIL}
+          </a>
+        </div>
+      )}
+    </>
+  );
+};

@@ -1,0 +1,944 @@
+import { BlockHttpService } from "@akashnetwork/http-sdk";
+import { faker } from "@faker-js/faker";
+import { NotFound } from "http-errors";
+import nock from "nock";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { container } from "tsyringe";
+
+import type { ApiKeyOutput } from "@src/auth/repositories/api-key/api-key.repository";
+import { ApiKeyAuthService } from "@src/auth/services/api-key/api-key-auth.service";
+import type { UserWalletOutput } from "@src/billing/repositories";
+import { UserWalletRepository } from "@src/billing/repositories";
+import { ManagedSignerService } from "@src/billing/services";
+import { CORE_CONFIG } from "@src/core";
+import { DeploymentReaderService } from "@src/deployment/services/deployment-reader/deployment-reader.service";
+import { ProviderService } from "@src/provider/services/provider/provider.service";
+import { app } from "@src/rest-app";
+import type { RestAkashDeploymentInfoResponse } from "@src/types/rest";
+import type { UserOutput } from "@src/user/repositories";
+import { UserRepository } from "@src/user/repositories";
+import { deploymentVersion, marketVersion } from "@src/utils/constants";
+
+import { createApiKey } from "@test/seeders/api-key.seeder";
+import { createDeployment } from "@test/seeders/deployment.seeder";
+import { createDeploymentInfoErrorSeed, createDeploymentInfoSeed } from "@test/seeders/deployment-info.seeder";
+import { createManyLeaseApiResponses } from "@test/seeders/lease-api-response.seeder";
+import { createLeaseStatus } from "@test/seeders/lease-status.seeder";
+import { createUser } from "@test/seeders/user.seeder";
+import { createUserWallet } from "@test/seeders/user-wallet.seeder";
+
+describe("Deployments API", () => {
+  const userRepository = container.resolve(UserRepository);
+  const apiKeyAuthService = container.resolve(ApiKeyAuthService);
+  const userWalletRepository = container.resolve(UserWalletRepository);
+  const providerService = container.resolve(ProviderService);
+  const blockHttpService = container.resolve(BlockHttpService);
+  const signerService = container.resolve(ManagedSignerService);
+  const deploymentReaderService = container.resolve(DeploymentReaderService);
+
+  let currentUser: UserOutput;
+  let knownUsers: Record<string, UserOutput>;
+  let knownApiKeys: Record<string, ApiKeyOutput>;
+  let knownWallets: Record<string, UserWalletOutput[]>;
+  let allWallets: UserWalletOutput[];
+  let currentHeight: number;
+
+  beforeEach(() => {
+    knownUsers = {};
+    knownApiKeys = {};
+    knownWallets = {};
+    allWallets = [];
+    currentHeight = faker.number.int({ min: 1000000, max: 10000000 });
+
+    jest.spyOn(userRepository, "findById").mockImplementation(async (id: string) => {
+      return Promise.resolve(
+        knownUsers[id]
+          ? {
+              ...knownUsers[id],
+              trial: false,
+              userWallets: { isTrialing: false }
+            }
+          : undefined
+      );
+    });
+
+    jest.spyOn(apiKeyAuthService, "getAndValidateApiKeyFromHeader").mockImplementation(async (key: string | undefined) => {
+      return knownApiKeys[key!];
+    });
+
+    jest.spyOn(blockHttpService, "getCurrentHeight").mockResolvedValue(currentHeight);
+
+    jest.spyOn(userWalletRepository, "findOneBy").mockImplementation(async (query: Partial<UserWalletOutput> | undefined) => {
+      return Promise.resolve(allWallets.find(wallet => wallet.address === query?.address));
+    });
+
+    const fakeWalletRepository = {
+      findByUserId: async (id: string) => {
+        return Promise.resolve(knownWallets[id]);
+      },
+      findOneByUserId: async (id: string) => {
+        return Promise.resolve(knownWallets[id][0]);
+      },
+      findFirst: async () => {
+        return Promise.resolve(knownWallets[currentUser.id][0]);
+      }
+    } as unknown as UserWalletRepository;
+
+    jest.spyOn(userWalletRepository, "accessibleBy").mockReturnValue(fakeWalletRepository);
+
+    jest.spyOn(signerService, "executeDerivedDecodedTxByUserId").mockResolvedValue({
+      code: 200,
+      transactionHash: "fake-transaction-hash",
+      hash: "fake-transaction-hash",
+      rawLog: "fake-raw-log"
+    });
+
+    jest.spyOn(providerService, "sendManifest").mockResolvedValue(true);
+    jest.spyOn(providerService, "getLeaseStatus").mockResolvedValue(createLeaseStatus());
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    nock.cleanAll();
+  });
+
+  afterAll(async () => {
+    await container.dispose();
+    jest.restoreAllMocks();
+    nock.cleanAll();
+  });
+
+  async function mockUser() {
+    const userId = faker.string.uuid();
+    const userApiKeySecret = faker.word.noun();
+    const user = createUser({ userId });
+    const apiKey = createApiKey({ userId });
+    const wallets = [createUserWallet({ userId, address: "akash13265twfqejnma6cc93rw5dxk4cldyz2zyy8cdm" })];
+
+    currentUser = user;
+    knownUsers[userId] = user;
+    knownApiKeys[userApiKeySecret] = apiKey;
+    knownWallets[user.id] = wallets;
+    allWallets.push(...wallets);
+
+    return { user, userApiKeySecret, wallets };
+  }
+
+  async function setupDeploymentInfoMock(wallets: UserWalletOutput[], dseq: string, deploymentInfo?: RestAkashDeploymentInfoResponse) {
+    const address = wallets[0].address;
+    const defaultDeploymentInfo =
+      deploymentInfo ||
+      createDeploymentInfoSeed({
+        owner: address!,
+        dseq
+      });
+
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/deployment/${deploymentVersion}/deployments/list?filters.owner=${address}`)
+      .reply(200, {
+        deployments: [defaultDeploymentInfo]
+      });
+
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/deployment/${deploymentVersion}/deployments/info?id.owner=${address}&id.dseq=${dseq}`)
+      .reply(200, defaultDeploymentInfo);
+
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/deployment/${deploymentVersion}/deployments/info?id.owner=${address}&id.dseq=9876`)
+      .reply(404, {
+        code: 404,
+        message: "Deployment not found"
+      });
+
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(
+        `/akash/deployment/${deploymentVersion}/deployments/list?filters.owner=${address}&pagination.limit=1&pagination.offset=0&pagination.count_total=true&pagination.reverse=false&filters.state=active`
+      )
+      .reply(200, {
+        deployments: [defaultDeploymentInfo],
+        pagination: {
+          total: 1,
+          next_key: null
+        }
+      });
+    await createDeployment({ owner: wallets[0].address!, dseq });
+
+    const leases = createManyLeaseApiResponses(2, {
+      owner: address!,
+      dseq,
+      state: "active"
+    });
+
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/market/${marketVersion}/leases/list?filters.owner=${address}&filters.dseq=${dseq}`)
+      .reply(200, { leases });
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/market/${marketVersion}/leases/list?filters.owner=${address}&filters.dseq=${dseq}&pagination.limit=1000`)
+      .reply(200, { leases });
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/market/${marketVersion}/leases/list?filters.owner=${address}&filters.dseq=9876&pagination.limit=1000`)
+      .reply(404, {
+        code: 404,
+        message: "Leases not found"
+      });
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/market/${marketVersion}/leases/list?filters.owner=${address}&filters.state=active`)
+      .reply(200, { leases });
+    nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+      .persist()
+      .get(`/akash/market/${marketVersion}/leases/list?filters.owner=${address}&filters.state=active`)
+      .reply(200, { leases });
+
+    return defaultDeploymentInfo;
+  }
+
+  function setupDeploymentListMock(wallets: UserWalletOutput[], count: number = 2, state: string = "active") {
+    const address = wallets[0].address;
+    const deployments: RestAkashDeploymentInfoResponse[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const dseq = faker.string.numeric();
+      const deploymentInfo = createDeploymentInfoSeed({
+        owner: address!,
+        dseq,
+        state
+      });
+
+      deployments.push(deploymentInfo);
+
+      nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+        .get(`/akash/deployment/${deploymentVersion}/deployments/info?id.owner=${address}&id.dseq=${dseq}`)
+        .reply(200, deploymentInfo);
+
+      const leases = createManyLeaseApiResponses(2, {
+        owner: address!,
+        dseq,
+        state: "active"
+      });
+
+      nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+        .get(`/akash/market/${marketVersion}/leases/list?filters.owner=${address}&filters.dseq=${dseq}`)
+        .reply(200, { leases });
+    }
+
+    return deployments;
+  }
+
+  describe("GET /v1/deployments", () => {
+    it("returns deployment by dseq", async () => {
+      const dseq = "1234";
+      const { userApiKeySecret, wallets } = await mockUser();
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { data: unknown };
+      expect(result.data).toEqual({
+        deployment: expect.any(Object),
+        escrow_account: expect.any(Object),
+        leases: expect.arrayContaining([expect.any(Object)])
+      });
+    });
+
+    it("returns 404 for an error in deployment info", async () => {
+      const dseq = "1234";
+      const { userApiKeySecret, wallets } = await mockUser();
+      await setupDeploymentInfoMock(wallets, dseq, createDeploymentInfoErrorSeed());
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(404);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "NotFoundError",
+        message: "Deployment not found",
+        code: "not_found",
+        type: "client_error"
+      });
+    });
+
+    it("returns 401 for an unauthenticated request", async () => {
+      const response = await app.request("/v1/deployments/1234", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json" })
+      });
+
+      expect(response.status).toBe(401);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "UnauthorizedError",
+        message: "Unauthorized",
+        code: "unauthorized",
+        type: "client_error"
+      });
+    });
+
+    it("returns 400 for invalid dseq 'undefined'", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments/undefined", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { data: { path: string[]; message: string }[] };
+      expect(result.data.find(error => error.path.join(".") === "dseq")?.message).toContain("Expected bigint, received string");
+    });
+
+    it("returns 400 for invalid dseq with non-numeric characters", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments/abc123", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { data: { path: string[]; message: string }[] };
+      expect(result.data.find(error => error.path.join(".") === "dseq")?.message).toContain("Expected bigint, received string");
+    });
+
+    it("returns all deployments when skip and limit are not provided", async () => {
+      const { userApiKeySecret, wallets } = await mockUser();
+      const deployments = setupDeploymentListMock(wallets, 2);
+
+      nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+        .persist()
+        .get(/\/akash\/deployment\/v1beta4\/deployments\/list\?.*/)
+        .reply(200, {
+          deployments,
+          pagination: {
+            total: deployments.length,
+            next_key: null
+          }
+        });
+
+      const response = await app.request("/v1/deployments", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { data: unknown };
+      expect(result.data).toEqual({
+        deployments: expect.arrayContaining([
+          expect.objectContaining({
+            deployment: expect.any(Object),
+            escrow_account: expect.any(Object),
+            leases: expect.arrayContaining([expect.any(Object)])
+          })
+        ]),
+        pagination: {
+          total: expect.any(Number),
+          skip: 0,
+          limit: expect.any(Number),
+          hasMore: false
+        }
+      });
+    });
+
+    it("returns paginated list of deployments when skip and limit are provided", async () => {
+      const { userApiKeySecret, wallets } = await mockUser();
+      const deployments = setupDeploymentListMock(wallets, 2, "active");
+
+      nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+        .persist()
+        .get(/\/akash\/deployment\/v1beta4\/deployments\/list\?.*/)
+        .reply(200, {
+          deployments: deployments.slice(0, 1),
+          pagination: {
+            total: deployments.length,
+            next_key: null
+          }
+        });
+
+      const response = await app.request("/v1/deployments?skip=0&limit=1", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { data: unknown };
+      expect(result.data).toEqual({
+        deployments: [
+          expect.objectContaining({
+            deployment: expect.any(Object),
+            escrow_account: expect.any(Object),
+            leases: expect.arrayContaining([expect.any(Object)])
+          })
+        ],
+        pagination: {
+          total: expect.any(Number),
+          skip: 0,
+          limit: 1,
+          hasMore: true
+        }
+      });
+    });
+
+    it("returns 400 if skip is negative", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments?skip=-1&limit=10", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+    });
+
+    it("returns 400 if limit is less than 1", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments?skip=0&limit=0", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+    });
+
+    it("filters deployments by status", async () => {
+      const { userApiKeySecret, wallets } = await mockUser();
+      const deployments = setupDeploymentListMock(wallets, 1, "active");
+
+      nock(container.resolve(CORE_CONFIG).REST_API_NODE_URL)
+        .persist()
+        .get(/\/akash\/deployment\/v1beta4\/deployments\/list\?.*/)
+        .reply(200, {
+          deployments,
+          pagination: {
+            total: deployments.length,
+            next_key: null
+          }
+        });
+
+      const response = await app.request("/v1/deployments?status=active", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { data: { deployments: unknown[] } };
+      expect(result.data.deployments).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            deployment: expect.objectContaining({
+              state: "active"
+            })
+          })
+        ])
+      );
+    });
+
+    it("returns 401 for an unauthenticated request", async () => {
+      const response = await app.request("/v1/deployments", {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json" })
+      });
+
+      expect(response.status).toBe(401);
+    });
+  });
+
+  describe("POST /v1/deployments", () => {
+    it("creates a deployment", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const yml = fs.readFileSync(path.resolve(__dirname, "../mocks/hello-world-sdl.yml"), "utf8");
+
+      const response = await app.request("/v1/deployments", {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            sdl: yml,
+            deposit: 5.5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(201);
+      const result = (await response.json()) as { data: unknown };
+      expect(result.data).toEqual({
+        dseq: expect.any(String),
+        manifest: expect.any(String),
+        signTx: {
+          code: 200,
+          transactionHash: expect.any(String),
+          hash: expect.any(String),
+          rawLog: expect.any(String)
+        }
+      });
+    });
+
+    it("returns 401 for an unauthenticated request", async () => {
+      const response = await app.request("/v1/deployments", {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            sdl: "",
+            deposit: 5.5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json" })
+      });
+
+      expect(response.status).toBe(401);
+    });
+
+    it("returns 400 for an SDL invalid in a meaningful way", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const yml = fs.readFileSync(path.resolve(__dirname, "../mocks/invalid-sdl.yml"), "utf8");
+
+      const response = await app.request("/v1/deployments", {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            sdl: yml,
+            deposit: 5.5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { message: string };
+      expect(result.message).toContain("Invalid SDL");
+    });
+
+    it("returns 400 if the SDL sent is invalid", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments", {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            sdl: "invalid-sdl",
+            deposit: 5.5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { message: string };
+      expect(result.message).toContain("Invalid SDL");
+    });
+
+    it("returns 400 if deposit is missing", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const yml = fs.readFileSync(path.resolve(__dirname, "../mocks/hello-world-sdl.yml"), "utf8");
+
+      const response = await app.request("/v1/deployments", {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            sdl: yml
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+    });
+  });
+
+  describe("DELETE /v1/deployments/{dseq}", () => {
+    it("should close a deployment successfully", async () => {
+      const { userApiKeySecret, wallets } = await mockUser();
+      const dseq = "1234";
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const mockTxResult = {
+        code: 0,
+        hash: "test-hash",
+        transactionHash: "test-hash",
+        rawLog: "success"
+      };
+
+      jest.spyOn(signerService, "executeDecodedTxByUserWallet").mockResolvedValueOnce(mockTxResult);
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "DELETE",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = await response.json();
+      expect(result).toEqual({
+        data: {
+          success: true
+        }
+      });
+    });
+
+    it("should return 404 if deployment does not exist", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const dseq = "1234";
+
+      jest.spyOn(deploymentReaderService, "findByWalletAndDseq").mockRejectedValueOnce(new NotFound("Deployment not found"));
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "DELETE",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(404);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "NotFoundError",
+        message: "Deployment not found",
+        code: "not_found",
+        type: "client_error"
+      });
+    });
+
+    it("should return 401 for an unauthenticated request", async () => {
+      const response = await app.request("/v1/deployments/1234", {
+        method: "DELETE",
+        headers: new Headers({ "Content-Type": "application/json" })
+      });
+
+      expect(response.status).toBe(401);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "UnauthorizedError",
+        message: "Unauthorized",
+        code: "unauthorized",
+        type: "client_error"
+      });
+    });
+
+    it("should return 400 for invalid dseq 'undefined'", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments/undefined", {
+        method: "DELETE",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { data: { path: string[]; message: string }[] };
+      expect(result.data.find(error => error.path.join(".") === "dseq")?.message).toContain("Expected bigint, received string");
+    });
+
+    it("should return 400 for invalid dseq with non-numeric characters", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments/abc123", {
+        method: "DELETE",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { data: { path: string[]; message: string }[] };
+      expect(result.data.find(error => error.path.join(".") === "dseq")?.message).toContain("Expected bigint, received string");
+    });
+
+    it("should return 400 for negative dseq", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request("/v1/deployments/-123", {
+        method: "DELETE",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { data: { path: string[]; code: string }[] };
+      console.dir(result, { depth: null });
+      expect(result.data.find(error => error.path.join(".") === "dseq")?.code).toBe("too_small");
+    });
+  });
+
+  describe("POST /v1/deployments/{dseq}/deposit", () => {
+    it("should deposit into a deployment successfully", async () => {
+      const { userApiKeySecret, wallets } = await mockUser();
+      const dseq = "1234";
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const mockTxResult = {
+        code: 0,
+        hash: "test-hash",
+        transactionHash: "test-hash",
+        rawLog: "success"
+      };
+
+      jest.spyOn(signerService, "executeDerivedDecodedTxByUserId").mockResolvedValueOnce(mockTxResult);
+
+      const response = await app.request(`/v1/deposit-deployment`, {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            dseq,
+            deposit: 5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+    });
+
+    it("should return 404 if deployment does not exist", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const dseq = "1234";
+
+      jest.spyOn(deploymentReaderService, "findByWalletAndDseq").mockRejectedValueOnce(new NotFound("Deployment not found"));
+
+      const response = await app.request(`/v1/deposit-deployment`, {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            dseq,
+            deposit: 5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(404);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "NotFoundError",
+        message: "Deployment not found",
+        code: "not_found",
+        type: "client_error"
+      });
+    });
+
+    it("should return 401 for an unauthenticated request", async () => {
+      const response = await app.request("/v1/deposit-deployment", {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            dseq: "1234",
+            deposit: 5
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json" })
+      });
+
+      expect(response.status).toBe(401);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "UnauthorizedError",
+        message: "Unauthorized",
+        code: "unauthorized",
+        type: "client_error"
+      });
+    });
+
+    it("should return 400 if deposit amount is not provided", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const dseq = "1234";
+
+      const response = await app.request(`/v1/deposit-deployment`, {
+        method: "POST",
+        body: JSON.stringify({
+          data: {
+            dseq
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+    });
+  });
+
+  describe("PUT /v1/deployments/{dseq}", () => {
+    it("should update a deployment successfully", async () => {
+      const { userApiKeySecret, wallets } = await mockUser();
+      const dseq = "1234";
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const mockTxResult = {
+        code: 0,
+        hash: "test-hash",
+        transactionHash: "test-hash",
+        rawLog: "success"
+      };
+
+      jest.spyOn(signerService, "executeDerivedDecodedTxByUserId").mockResolvedValueOnce(mockTxResult);
+
+      const yml = fs.readFileSync(path.resolve(__dirname, "../mocks/hello-world-sdl.yml"), "utf8");
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          data: {
+            sdl: yml
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { data: unknown };
+      expect(result.data).toEqual({
+        deployment: expect.any(Object),
+        escrow_account: expect.any(Object),
+        leases: expect.arrayContaining([expect.any(Object)])
+      });
+    });
+
+    it("should return 404 if deployment does not exist", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const dseq = "1234";
+
+      jest.spyOn(deploymentReaderService, "findByWalletAndDseq").mockRejectedValueOnce(new NotFound("Deployment not found"));
+
+      const yml = fs.readFileSync(path.resolve(__dirname, "../mocks/hello-world-sdl.yml"), "utf8");
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          data: {
+            sdl: yml
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(404);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "NotFoundError",
+        message: "Deployment not found",
+        code: "not_found",
+        type: "client_error"
+      });
+    });
+
+    it("should return 401 for an unauthenticated request", async () => {
+      const response = await app.request("/v1/deployments/1234", {
+        method: "PUT",
+        body: JSON.stringify({
+          data: {
+            sdl: "test-sdl"
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json" })
+      });
+
+      expect(response.status).toBe(401);
+      const result = await response.json();
+      expect(result).toEqual({
+        error: "UnauthorizedError",
+        message: "Unauthorized",
+        code: "unauthorized",
+        type: "client_error"
+      });
+    });
+
+    it("should return 400 if SDL is invalid", async () => {
+      const { userApiKeySecret } = await mockUser();
+      const dseq = "1234";
+
+      const response = await app.request(`/v1/deployments/${dseq}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          data: {
+            sdl: "invalid-sdl"
+          }
+        }),
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+      const result = (await response.json()) as { message: string };
+      expect(result.message).toContain("Invalid SDL");
+    });
+  });
+
+  describe("GET /v1/addresses/{address}/deployments/{skip}/{limit}", () => {
+    it("returns deployment by dseq", async () => {
+      const dseq = "1234";
+      const { userApiKeySecret, wallets } = await mockUser();
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const response = await app.request(`/v1/addresses/${wallets[0].address}/deployments/0/1?status=active`, {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      const result = await response.json();
+      expect(result).toEqual({
+        count: 1,
+        results: [
+          expect.objectContaining({
+            owner: wallets[0].address,
+            dseq,
+            status: "active",
+            createdHeight: expect.any(Number),
+            escrowAccount: expect.any(Object),
+            cpuUnits: expect.any(Number),
+            gpuUnits: expect.any(Number),
+            memoryQuantity: expect.any(Number),
+            storageQuantity: expect.any(Number),
+            leases: expect.arrayContaining([expect.any(Object)])
+          })
+        ]
+      });
+    });
+  });
+
+  describe("GET /v1/deployment/{owner}/{dseq}", () => {
+    it("returns deployment by owner and dseq", async () => {
+      const dseq = "1234";
+      const { userApiKeySecret, wallets } = await mockUser();
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const response = await app.request(`/v1/deployment/${wallets[0].address}/${dseq}`, {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { owner: string; dseq: string };
+      expect(result.owner).toEqual(wallets[0].address);
+      expect(result.dseq).toEqual(dseq);
+    });
+
+    it("returns 404 when deployment is not found", async () => {
+      const dseq = "1234";
+      const { userApiKeySecret, wallets } = await mockUser();
+      await setupDeploymentInfoMock(wallets, dseq);
+
+      const response = await app.request(`/v1/deployment/${wallets[0].address}/9876`, {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(404);
+    });
+
+    it("returns 400 when owner is not a valid akash address", async () => {
+      const { userApiKeySecret } = await mockUser();
+
+      const response = await app.request(`/v1/deployment/invalid/1234`, {
+        method: "GET",
+        headers: new Headers({ "Content-Type": "application/json", "x-api-key": userApiKeySecret })
+      });
+
+      expect(response.status).toBe(400);
+    });
+  });
+});

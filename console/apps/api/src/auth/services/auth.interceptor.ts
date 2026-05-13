@@ -1,0 +1,142 @@
+import { createOtelLogger } from "@akashnetwork/logging/otel";
+import { context as otelContext, propagation, trace } from "@opentelemetry/api";
+import { secondsInMinute } from "date-fns";
+import { Context, Next } from "hono";
+import { BadRequest, Unauthorized } from "http-errors";
+import { LRUCache } from "lru-cache";
+import { singleton } from "tsyringe";
+
+import { AbilityService } from "@src/auth/services/ability/ability.service";
+import { AuthService } from "@src/auth/services/auth.service";
+import { ExecutionContextService } from "@src/core/services/execution-context/execution-context.service";
+import { withSpan } from "@src/core/services/tracing/tracing.service";
+import type { HonoInterceptor } from "@src/core/types/hono-interceptor.type";
+import { UserOutput, UserRepository } from "@src/user/repositories";
+import { ApiKeyOutput, ApiKeyRepository } from "../repositories/api-key/api-key.repository";
+import { ApiKeyAuthService } from "./api-key/api-key-auth.service";
+import { UserAuthTokenService } from "./user-auth-token/user-auth-token.service";
+
+const LAST_USER_ACTIVITY_THROTTLE_TIME_SECONDS = 30 * secondsInMinute;
+
+@singleton()
+export class AuthInterceptor implements HonoInterceptor {
+  private readonly logger = createOtelLogger({ context: AuthInterceptor.name });
+  private readonly lastUserActivityCache = new LRUCache<string, Date>({
+    max: 1e5,
+    ttl: LAST_USER_ACTIVITY_THROTTLE_TIME_SECONDS * 1000,
+    allowStale: true
+  });
+
+  constructor(
+    private readonly abilityService: AbilityService,
+    private readonly userRepository: UserRepository,
+    private readonly authService: AuthService,
+    private readonly userAuthService: UserAuthTokenService,
+    private readonly apiKeyRepository: ApiKeyRepository,
+    private readonly apiKeyAuthService: ApiKeyAuthService,
+    private readonly executionContextService: ExecutionContextService
+  ) {}
+
+  intercept() {
+    return async (c: Context, next: Next) => {
+      return withSpan("AuthInterceptor.intercept", async () => {
+        const bearer = c.req.header("authorization");
+        const apiKey = c.req.header("x-api-key");
+
+        if (bearer && apiKey) {
+          throw new BadRequest("Authorization and X-Api-Key headers are mutually exclusive");
+        }
+
+        let userId: string | null | undefined;
+        if (bearer) {
+          try {
+            userId = await this.userAuthService.getValidUserId(bearer, c.env);
+          } catch (error) {
+            this.logger.warn({ event: "AUTH_TOKEN_VALIDATION_FAILED", error });
+          }
+        }
+
+        if (userId) {
+          const currentUser = await this.userRepository.findByUserId(userId);
+          await this.auth(currentUser);
+          c.set("user", currentUser);
+          return await this.#nextWithUserContext(currentUser, next);
+        }
+
+        if (apiKey) {
+          try {
+            const apiKeyOutput = await this.apiKeyAuthService.getAndValidateApiKeyFromHeader(apiKey);
+            const currentUser = await this.userRepository.findById(apiKeyOutput.userId);
+
+            await Promise.all([currentUser ? this.markApiKeyAsUsed(apiKeyOutput) : null, this.auth(currentUser)]);
+            c.set("user", currentUser);
+
+            return await this.#nextWithUserContext(currentUser, next);
+          } catch (error) {
+            this.logger.error(error);
+            throw new Unauthorized("Invalid API key");
+          }
+        }
+
+        this.authService.ability = this.abilityService.EMPTY_ABILITY;
+        return await next();
+      });
+    };
+  }
+
+  clearLastUserActivityCache(): void {
+    this.lastUserActivityCache.clear();
+  }
+
+  async #nextWithUserContext(user: UserOutput | undefined, next: Next) {
+    if (!user) {
+      return await next();
+    }
+
+    const activeContext = otelContext.active();
+    const currentBaggage = propagation.getBaggage(activeContext) ?? propagation.createBaggage();
+    const newBaggage = currentBaggage.setEntry("user.id", { value: user.id });
+    const contextWithBaggage = propagation.setBaggage(activeContext, newBaggage);
+
+    trace.getSpan(activeContext)?.setAttribute("user.id", user.id);
+
+    return await otelContext.with(contextWithBaggage, () => next());
+  }
+
+  private async auth(user?: UserOutput) {
+    this.authService.currentUser = user;
+    if (user) {
+      this.authService.ability = this.abilityService.getAbilityFor(this.getUserRole(user), user);
+      await this.markUserAsActive(user.id);
+    } else {
+      this.authService.ability = this.abilityService.EMPTY_ABILITY;
+    }
+  }
+
+  private getUserRole(user: UserOutput) {
+    return user.trial === false ? "REGULAR_PAYING_USER" : "REGULAR_USER";
+  }
+
+  private shouldMarkUserAsActive(userId: UserOutput["id"], now: Date): boolean {
+    const lastActiveAt = this.lastUserActivityCache.get(userId);
+    return !lastActiveAt || now.getTime() - lastActiveAt.getTime() > this.lastUserActivityCache.ttl;
+  }
+
+  private async markUserAsActive(userId: string) {
+    const now = new Date();
+    if (this.shouldMarkUserAsActive(userId, now)) {
+      this.lastUserActivityCache.set(userId, now);
+      const httpContext = this.executionContextService.get("HTTP_CONTEXT");
+      await this.userRepository.markAsActive(userId, {
+        throttleTimeSeconds: LAST_USER_ACTIVITY_THROTTLE_TIME_SECONDS,
+        ip: httpContext?.var.clientInfo?.ip,
+        fingerprint: httpContext?.var.clientInfo?.fingerprint
+      });
+    }
+  }
+
+  private async markApiKeyAsUsed(apiKeyOutput?: ApiKeyOutput) {
+    if (!apiKeyOutput || !this.shouldMarkUserAsActive(apiKeyOutput.userId, new Date())) return;
+    await this.apiKeyRepository.markAsUsed(apiKeyOutput.id, LAST_USER_ACTIVITY_THROTTLE_TIME_SECONDS);
+  }
+}

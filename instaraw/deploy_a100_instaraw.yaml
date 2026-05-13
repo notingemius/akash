@@ -1,0 +1,123 @@
+version: "2.0"
+
+services:
+  comfyui:
+    image: yannmichaux/comfyui:latest
+    command:
+      - /bin/bash
+      - -lc
+    args:
+      - |
+        set -uo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        mkdir -p /data
+        exec > >(tee -a /data/startup.log) 2>&1
+        echo "===== startup $(date -Is) ====="
+
+        apt-get update
+        apt-get install -y --no-install-recommends openssh-server rsync git curl ca-certificates procps ffmpeg aria2
+
+        mkdir -p /run/sshd /root/.ssh /data/custom_nodes /data/models /data/input /data/output /data/workflows
+        chmod 700 /root/.ssh
+        printf '%s\n' "$SSH_PUBKEY" > /root/.ssh/authorized_keys
+        chmod 600 /root/.ssh/authorized_keys
+        sed -ri 's/^#?PermitRootLogin .*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+        sed -ri 's/^#?PasswordAuthentication .*/PasswordAuthentication no/' /etc/ssh/sshd_config
+        /usr/sbin/sshd || true
+
+        if [ ! -d /data/comfyui/.git ]; then
+          rm -rf /data/comfyui
+          git clone https://github.com/comfyanonymous/ComfyUI.git /data/comfyui
+        else
+          git -C /data/comfyui fetch origin
+          git -C /data/comfyui reset --hard origin/master
+        fi
+
+        if [ ! -d /data/custom_nodes/ComfyUI-Manager/.git ]; then
+          rm -rf /data/custom_nodes/ComfyUI-Manager
+          git clone https://github.com/ltdrdata/ComfyUI-Manager.git /data/custom_nodes/ComfyUI-Manager
+        else
+          git -C /data/custom_nodes/ComfyUI-Manager fetch origin
+          git -C /data/custom_nodes/ComfyUI-Manager reset --hard origin/main || git -C /data/custom_nodes/ComfyUI-Manager reset --hard origin/master
+        fi
+
+        rm -rf /data/comfyui/custom_nodes /data/comfyui/models /data/comfyui/input /data/comfyui/output
+        ln -s /data/custom_nodes /data/comfyui/custom_nodes
+        ln -s /data/models /data/comfyui/models
+        ln -s /data/input /data/comfyui/input
+        ln -s /data/output /data/comfyui/output
+        mkdir -p /data/comfyui/user/default
+        rm -rf /data/comfyui/user/default/workflows
+        ln -s /data/workflows /data/comfyui/user/default/workflows
+
+        /app/venv/bin/python -m pip install --no-cache-dir -r /data/comfyui/requirements.txt || echo "ComfyUI requirements install failed"
+        if [ -f /data/custom_nodes/ComfyUI-Manager/requirements.txt ]; then
+          /app/venv/bin/python -m pip install --no-cache-dir -r /data/custom_nodes/ComfyUI-Manager/requirements.txt || echo "Manager requirements install failed"
+        fi
+
+        echo "ComfyUI head: $(git -C /data/comfyui rev-parse --short HEAD)"
+        echo "Manager head: $(git -C /data/custom_nodes/ComfyUI-Manager rev-parse --short HEAD)"
+
+        cd /data/comfyui
+        while true; do
+          /app/venv/bin/python main.py --listen 0.0.0.0 --port 8188
+          echo "ComfyUI exited at $(date -Is), restarting in 5s"
+          sleep 5
+        done
+    env:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      - SSH_PUBKEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIWRuEr2m8MZ91BLHHGHG7PIVzK6XBM5IlMmzJUnaMdh notin@DESKTOP-MV8THI
+    expose:
+      - port: 8188
+        as: 80
+        to:
+          - global: true
+        http_options:
+          max_body_size: 104857600
+          read_timeout: 60000
+          send_timeout: 60000
+      - port: 22
+        as: 22
+        proto: tcp
+        to:
+          - global: true
+    params:
+      storage:
+        data:
+          mount: /data
+
+profiles:
+  compute:
+    comfyui:
+      resources:
+        cpu:
+          units: 16
+        memory:
+          size: 96Gi
+        gpu:
+          units: 1
+          attributes:
+            vendor:
+              nvidia:
+                - model: a100
+                  ram: 80Gi
+        storage:
+          - size: 30Gi
+          - name: data
+            size: 220Gi
+            attributes:
+              persistent: true
+              class: beta3
+  placement:
+    a100-instaraw:
+      pricing:
+        comfyui:
+          denom: uakt
+          amount: 5000000
+
+deployment:
+  comfyui:
+    a100-instaraw:
+      profile: comfyui
+      count: 1

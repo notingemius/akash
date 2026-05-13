@@ -1,0 +1,218 @@
+{
+  "dseq": "26555331",
+  "selected": {
+    "bid": {
+      "id": {
+        "owner": "akash14gr2xsjd8624cpkv2fqafsddd6lnvlr53hmmsa",
+        "dseq": "26555331",
+        "gseq": 1,
+        "oseq": 1,
+        "provider": "akash17erkmem6xcugfnew2c0ujfqtet32j29ztk03jt",
+        "bseq": 0
+      },
+      "state": "open",
+      "price": {
+        "denom": "uact",
+        "amount": "3535.864567000000000000"
+      },
+      "created_at": "26555333",
+      "resources_offer": [
+        {
+          "resources": {
+            "id": 1,
+            "cpu": {
+              "units": {
+                "val": "16000"
+              },
+              "attributes": []
+            },
+            "memory": {
+              "quantity": {
+                "val": "103079215104"
+              },
+              "attributes": []
+            },
+            "storage": [
+              {
+                "name": "default",
+                "quantity": {
+                  "val": "32212254720"
+                },
+                "attributes": []
+              },
+              {
+                "name": "data",
+                "quantity": {
+                  "val": "161061273600"
+                },
+                "attributes": [
+                  {
+                    "key": "class",
+                    "value": "beta3"
+                  },
+                  {
+                    "key": "persistent",
+                    "value": "true"
+                  }
+                ]
+              }
+            ],
+            "gpu": {
+              "units": {
+                "val": "1"
+              },
+              "attributes": [
+                {
+                  "key": "vendor/nvidia/model/h100/ram/80Gi",
+                  "value": "true"
+                }
+              ]
+            },
+            "endpoints": [
+              {
+                "kind": "SHARED_HTTP",
+                "sequence_number": 0
+              },
+              {
+                "kind": "RANDOM_PORT",
+                "sequence_number": 0
+              }
+            ]
+          },
+          "count": 1,
+          "prices": null
+        }
+      ]
+    },
+    "escrow_account": {
+      "id": {
+        "scope": "bid",
+        "xid": "akash14gr2xsjd8624cpkv2fqafsddd6lnvlr53hmmsa/26555331/1/1/akash17erkmem6xcugfnew2c0ujfqtet32j29ztk03jt"
+      },
+      "state": {
+        "owner": "akash17erkmem6xcugfnew2c0ujfqtet32j29ztk03jt",
+        "state": "open",
+        "transferred": [
+          {
+            "denom": "uakt",
+            "amount": "0.000000000000000000"
+          }
+        ],
+        "settled_at": "26555333",
+        "funds": [
+          {
+            "denom": "uakt",
+            "amount": "500000.000000000000000000"
+          }
+        ],
+        "deposits": [
+          {
+            "owner": "akash17erkmem6xcugfnew2c0ujfqtet32j29ztk03jt",
+            "height": "26555333",
+            "source": "balance",
+            "balance": {
+              "denom": "uakt",
+              "amount": "500000.000000000000000000"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "lease": {
+    "data": {
+      "deployment": {
+        "id": {
+          "owner": "akash14gr2xsjd8624cpkv2fqafsddd6lnvlr53hmmsa",
+          "dseq": "26555331"
+        },
+        "state": "active",
+        "hash": "JaCLkhXALP9YedAEU940yEZKAvbVJjSYxkyn53Vn7Uo=",
+        "created_at": "26555332"
+      },
+      "leases": [
+        {
+          "id": {
+            "owner": "akash14gr2xsjd8624cpkv2fqafsddd6lnvlr53hmmsa",
+            "dseq": "26555331",
+            "gseq": 1,
+            "oseq": 1,
+            "provider": "akash17erkmem6xcugfnew2c0ujfqtet32j29ztk03jt",
+            "bseq": 0
+          },
+          "state": "active",
+          "price": {
+            "denom": "uact",
+            "amount": "3535.864567000000000000"
+          },
+          "created_at": "26555334",
+          "closed_on": "0",
+          "reason": "lease_closed_invalid",
+          "status": {
+            "services": {
+              "comfyui": {
+                "name": "comfyui",
+                "available": 1,
+                "total": 1,
+                "uris": [
+                  "cojn8g817hcnbenchv7ig04pus.ingress.h100.wdc.hh.akash.pub"
+                ],
+                "observed_generation": 1,
+                "replicas": 1,
+                "updated_replicas": 1,
+                "ready_replicas": 0,
+                "available_replicas": 1
+              }
+            },
+            "forwarded_ports": {
+              "comfyui": [
+                {
+                  "host": "provider.h100.wdc.hh.akash.pub",
+                  "port": 22,
+                  "externalPort": 30625,
+                  "proto": "TCP",
+                  "name": "comfyui"
+                }
+              ]
+            },
+            "ips": null
+          }
+        }
+      ],
+      "escrow_account": {
+        "id": {
+          "scope": "deployment",
+          "xid": "akash14gr2xsjd8624cpkv2fqafsddd6lnvlr53hmmsa/26555331"
+        },
+        "state": {
+          "owner": "akash14gr2xsjd8624cpkv2fqafsddd6lnvlr53hmmsa",
+          "state": "open",
+          "transferred": [
+            {
+              "denom": "uact",
+              "amount": "0.000000000000000000"
+            }
+          ],
+          "settled_at": "26555334",
+          "funds": [
+            {
+              "denom": "uact",
+              "amount": "5000000.000000000000000000"
+            }
+          ],
+          "deposits": [
+            {
+              "owner": "akash17f8kfdvzaamk6gapy6tsrf8sg4cdd0296kkhnz",
+              "height": "26555332",
+              "source": "grant",
+              "balance": {
+                "denom": "uact",
+                "amount": "5000000.000000000000000000"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

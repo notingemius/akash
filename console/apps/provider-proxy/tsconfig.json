@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "outDir": "dist",
+    "noEmit": true
+  },
+  "include": ["**/*.ts"],
+  "exclude": [],
+  "extends": "./tsconfig.build.json"
+}

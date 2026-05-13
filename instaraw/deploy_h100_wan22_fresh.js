@@ -1,0 +1,128 @@
+const fs = require("node:fs");
+
+const API_BASE_URL = "https://console-api.akash.network";
+const API_KEY = process.env.CONSOLE_API_KEY;
+const SDL_PATH = process.argv[2] || "deploy_h100_wan22_fresh.yaml";
+
+const preferredProviders = [
+  "akash17erkmem6xcugfnew2c0ujfqtet32j29ztk03jt", // US, H100 80Gi, persistent
+  "akash15pkdkewzarpsx42t98vzf45h42hlq6ra8w96hr", // AMS H100 80Gi, if it frees up
+  "akash1ta6d9l4ujhj6ztvveyjuyr3zha3te3txz5nr5d", // US A100 80Gi fallback if SDL is changed
+  "akash12v6dhc8awlwhv438jjyw80eguhgtm735mfv3fx", // US A100 80Gi fallback if SDL is changed
+];
+
+if (!API_KEY) {
+  console.error("CONSOLE_API_KEY is required.");
+  process.exit(1);
+}
+
+async function apiRequest(endpoint, options = {}) {
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": API_KEY,
+      ...(options.headers || {}),
+    },
+  });
+
+  const text = await response.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = text;
+  }
+
+  if (!response.ok) {
+    throw new Error(`API ${response.status}: ${typeof data === "string" ? data : JSON.stringify(data)}`);
+  }
+
+  return data;
+}
+
+async function waitForBids(dseq, attempts = 50) {
+  for (let i = 1; i <= attempts; i++) {
+    const response = await apiRequest(`/v1/bids?dseq=${encodeURIComponent(dseq)}`);
+    const bids = response.data || [];
+    console.log(`bids ${i}/${attempts}: ${bids.length}`);
+    if (bids.length) return bids;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+  throw new Error("No bids received.");
+}
+
+function bidPriceNumber(bid) {
+  return Number(bid?.bid?.price?.amount || Number.MAX_SAFE_INTEGER);
+}
+
+function gpuLabel(bid) {
+  return bid?.bid?.resources_offer?.[0]?.resources?.gpu?.attributes?.map((a) => a.key).join(",") || "";
+}
+
+function summarizeBid(bid) {
+  const id = bid.bid.id;
+  return {
+    provider: id.provider,
+    price: `${bid.bid.price.amount} ${bid.bid.price.denom}`,
+    gpu: gpuLabel(bid),
+  };
+}
+
+function selectBid(bids) {
+  const summarized = bids.map(summarizeBid).sort((a, b) => Number(a.price.split(" ")[0]) - Number(b.price.split(" ")[0]));
+  console.log("received bids:");
+  console.log(JSON.stringify(summarized, null, 2));
+
+  for (const provider of preferredProviders) {
+    const matching = bids
+      .filter((item) => item?.bid?.id?.provider === provider)
+      .sort((a, b) => bidPriceNumber(a) - bidPriceNumber(b));
+    if (matching.length) return matching[0];
+  }
+
+  return bids.slice().sort((a, b) => bidPriceNumber(a) - bidPriceNumber(b))[0];
+}
+
+async function main() {
+  const sdl = fs.readFileSync(SDL_PATH, "utf8");
+  console.log("creating fresh WAN2.2 H100 deployment...");
+  const created = await apiRequest("/v1/deployments", {
+    method: "POST",
+    body: JSON.stringify({ data: { sdl, deposit: 5 } }),
+  });
+
+  const dseq = created.data.dseq;
+  const manifest = created.data.manifest;
+  console.log(`created dseq=${dseq}`);
+
+  const bids = await waitForBids(dseq);
+  const selected = selectBid(bids);
+  const id = selected.bid.id;
+  console.log(`selected provider=${id.provider}`);
+  console.log(`selected price=${selected.bid.price.amount} ${selected.bid.price.denom}`);
+  console.log(`selected gpu=${gpuLabel(selected)}`);
+
+  const lease = await apiRequest("/v1/leases", {
+    method: "POST",
+    body: JSON.stringify({
+      manifest,
+      leases: [
+        {
+          dseq,
+          gseq: id.gseq,
+          oseq: id.oseq,
+          provider: id.provider,
+        },
+      ],
+    }),
+  });
+
+  fs.writeFileSync("deployment-result-h100-wan22-fresh.json", JSON.stringify({ dseq, selected, lease }, null, 2));
+  console.log(`lease created dseq=${dseq}`);
+}
+
+main().catch((error) => {
+  console.error(error.message || error);
+  process.exit(1);
+});
